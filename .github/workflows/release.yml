@@ -1,0 +1,36 @@
+# Builds wp2video.zip with build.bat on Windows and publishes it as a release when a v* tag is pushed.
+# The release notes are the tag's annotation: git tag -a v1.2.3 -F notes.md
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Get ffmpeg (Gyan full build, the one winget installs)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z -OutFile ff.7z
+          7z x ff.7z -offbuild | Out-Null
+          $dir = (Get-ChildItem ffbuild -Directory)[0].FullName
+          $help = & "$dir\bin\ffmpeg.exe" -hide_banner -h filter=gfxcapture
+          if (-not ($help -match "gfxcapture AVOptions")) { throw "This ffmpeg build has no gfxcapture" }
+          & "$dir\bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1
+          "FFDIR=$dir" | Out-File -Append $env:GITHUB_ENV
+      - name: Build
+        shell: cmd
+        run: |
+          python -m venv .venv || exit /b 1
+          .venv\Scripts\python -m pip install --quiet pyinstaller || exit /b 1
+          call build.bat "%FFDIR%"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" release/wp2video.zip --title "${{ github.ref_name }}" --notes-from-tag --verify-tag
