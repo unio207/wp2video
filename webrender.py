@@ -247,15 +247,25 @@ def render_range(folder, proj, W, H, fps, start, end, ff, enc, seg, tick, epoch)
             b.js(f"window.__wp2v.step({i * 1000 / fps})")
         enc_p = subprocess.Popen([ff, "-y", "-hide_banner", "-v", "error", "-f", "image2pipe", "-c:v", "mjpeg",
                                   "-framerate", str(fps), "-i", "-"] + enc + ["-an", seg],
-                                 stdin=subprocess.PIPE, creationflags=w.NOWIN)
+                                 stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=w.NOWIN)
+        err = []  # read as it comes, so a full stderr pipe can't stall ffmpeg
+        reader = threading.Thread(target=lambda: err.extend(enc_p.stderr), daemon=True)
+        reader.start()
         for i in range(start, end):
             b.js(f"window.__wp2v.step({i * 1000 / fps})")
             shot = b.call("Page.captureScreenshot", format="jpeg", quality=95, optimizeForSpeed=True)
-            enc_p.stdin.write(base64.b64decode(shot["data"]))
+            try:
+                enc_p.stdin.write(base64.b64decode(shot["data"]))
+            except OSError:  # ffmpeg quit; its own error, raised below, says why
+                break
             tick()
-        enc_p.stdin.close()
+        try:
+            enc_p.stdin.close()
+        except OSError:
+            pass
         if enc_p.wait():
-            raise RuntimeError("ffmpeg failed to encode the frames.")
+            reader.join(5)
+            raise w.ffmpeg_error(b"".join(err).decode("utf-8", "replace"))
     finally:
         b.close()
         if enc_p and enc_p.poll() is None:
@@ -314,8 +324,8 @@ def render_web(path, res, fps, seconds, fmt, out_dir, status, progress, workers=
         with open(listing, "w", encoding="utf-8") as f:
             f.writelines(f"file '{s}'\n" for s in segs)
         joined = os.path.join(tmp, "joined.mkv") if seamless else out
-        subprocess.run([ff, "-y", "-hide_banner", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing,
-                        "-c", "copy"] + ([] if seamless else mux) + [joined], check=True, creationflags=w.NOWIN)
+        w.run_checked([ff, "-y", "-hide_banner", "-v", "error", "-f", "concat", "-safe", "0", "-i", listing,
+                       "-c", "copy"] + ([] if seamless else mux) + [joined])
         if seamless:
             status("Making it loop seamlessly...")
             w.make_seamless(ff, joined, out, seconds, codec, fmt, progress)

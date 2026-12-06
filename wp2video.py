@@ -251,18 +251,44 @@ def make_seamless(ff, src, out, seconds, enc, fmt, progress):
                seconds, progress)
 
 
+# lines ffmpeg prints after an error, reporting how each part of the pipeline stopped because of it
+FF_AFTERMATH = ("Terminating thread with return code", "Task finished with error code", "Nothing was written into output",
+                "Conversion failed", "Error sending frames to consumers", "Could not open encoder before EOF",
+                "Error while filtering", "Error opening output files")
+
+
+def ffmpeg_error(stderr):
+    """A RuntimeError for a failed ffmpeg run (started with -v error), led by the lines that say why.
+
+    ffmpeg prints the cause first: for NVENC on the wrong GPU, "OpenEncodeSessionEx failed: no encode device".
+    What follows is mostly aftermath, such as "Task finished with error code: -2 (No such file or directory)",
+    and showing only the end of the output, as this used to, cut the cause off."""
+    lines = [re.sub(r" @ (0x)?[0-9a-fA-F]+\]", "]", l.strip())[:300] for l in stderr.splitlines() if l.strip()]
+    cause = [l for l in lines if not any(a in l for a in FF_AFTERMATH)] or lines
+    return RuntimeError("ffmpeg failed:\n" + ("\n".join(cause[:6]) or "(it printed no error)"))
+
+
+def run_checked(cmd):
+    """Run ffmpeg to the end; on failure raise ffmpeg_error. cmd should have -v error."""
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+    if r.returncode:
+        raise ffmpeg_error(r.stderr)
+
+
 def run_ffmpeg(cmd, seconds, progress):
     """Run ffmpeg with -progress on stdout, reporting 0..1 to progress()."""
-    p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True, creationflags=NOWIN)
+    p = subprocess.Popen(cmd[:1] + ["-v", "error", "-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
     err = []
-    threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+    reader = threading.Thread(target=lambda: err.extend(p.stderr), daemon=True)
+    reader.start()
     for line in p.stdout:
         if line.startswith("out_time_us=") and line.strip()[12:].isdigit():
             progress(min(1.0, int(line.strip()[12:]) / 1e6 / seconds))
     p.wait()
+    reader.join(5)
     if p.returncode:
-        raise RuntimeError("ffmpeg failed:\n" + "".join(err)[-800:])
+        raise ffmpeg_error("".join(err))
 
 
 # ---------- Wallpaper Engine window ----------
@@ -382,8 +408,8 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
         out = unique(title, fmt)
         if fmt == "png":  # a frame 1 s in (or halfway, for a short file), at the file's own size
             status("Saving a full-size still...")
-            subprocess.run([ff, "-y", "-hide_banner", "-v", "error", "-ss", str(min(1.0, (duration(ff, src) or 0) / 2)),
-                            "-i", src, "-frames:v", "1", out], check=True, creationflags=NOWIN)
+            run_checked([ff, "-y", "-hide_banner", "-v", "error", "-ss", str(min(1.0, (duration(ff, src) or 0) / 2)),
+                         "-i", src, "-frames:v", "1", out])
         elif src.lower().endswith("." + fmt):
             status("Copying video file...")
             shutil.copy2(src, out)
@@ -504,8 +530,7 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
             status("Saving...")
             tag = ["-tag:v", "hvc1"] if "hevc" in enc or enc == "libx265" else []
             fast = ["-movflags", "+faststart"] if fmt == "mp4" else []
-            subprocess.run([ff, "-y", "-hide_banner", "-v", "error", "-i", tmp, "-c", "copy"] + tag + fast + [out],
-                           check=True, creationflags=NOWIN)
+            run_checked([ff, "-y", "-hide_banner", "-v", "error", "-i", tmp, "-c", "copy"] + tag + fast + [out])
     finally:
         os.remove(tmp)
     return out
