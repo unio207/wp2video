@@ -328,6 +328,28 @@ def grab_frame(ff, h, out):
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
+_gpu_frames_ok = {}
+
+
+def nvenc_takes_capture(ff, h, enc):
+    """True if enc can encode gfxcapture's frames straight from GPU memory.
+
+    gfxcapture puts its frames on Windows' default graphics adapter. On a laptop with two GPUs that is often the
+    integrated one, and NVENC then fails with "no encode device", which ffmpeg reports as error code -2 (No such
+    file or directory). The encoder probe in works() passes anyway, because it feeds frames from system memory.
+    The answer depends on the PC, not the wallpaper, so it's tested once, on the first export's window."""
+    if (ff, enc) not in _gpu_frames_ok:
+        try:
+            r = subprocess.run([ff, "-hide_banner", "-v", "error", "-filter_complex", f"gfxcapture=hwnd={h}:capture_cursor=0",
+                                "-frames:v", "1", "-c:v", enc] + enc_args(enc) + ["-f", "null", "-"],
+                               capture_output=True, creationflags=NOWIN, timeout=10)
+            ok = r.returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False  # recording through system memory works either way, just with a copy per frame
+        _gpu_frames_ok[(ff, enc)] = ok
+    return _gpu_frames_ok[(ff, enc)]
+
+
 def measure_fps(ff, h, cap_max):
     r = subprocess.run([ff, "-hide_banner", "-filter_complex", f"gfxcapture=hwnd={h}:max_framerate={cap_max}:capture_cursor=0",
                         "-t", "3", "-fps_mode", "passthrough", "-f", "null", "-"],
@@ -456,7 +478,7 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
         enc = capture_encoder(ff, fmt, W, H, fps) or pick_encoder(ff, "h264")  # beyond H.264's limits: HEVC
         status(f"Recording {W}x{H} at {fps} fps{note}...")
         src = f"gfxcapture=hwnd={h}:max_framerate={fps}:capture_cursor=0{crop}"
-        if not enc.endswith("_nvenc"):
+        if not (enc.endswith("_nvenc") and nvenc_takes_capture(ff, h, enc)):  # else via system memory
             src += ",hwdownload,format=bgra"
         tmp = unique(title + ".part", "mkv")
         run_ffmpeg([ff, "-y", "-hide_banner", "-filter_complex", src, "-t", str(seconds + extra), "-fps_mode", "cfr",
