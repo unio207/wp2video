@@ -207,7 +207,7 @@ def enc_args(enc):
     if enc.endswith("_nvenc"):
         return ["-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", "18" if "av1" not in enc else "24"]
     if enc.endswith("_amf"):
-        return ["-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"]
+        return ["-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"]
     if enc.endswith("_qsv"):
         return ["-preset", "medium", "-global_quality", "20", "-pix_fmt", "nv12"]
     if enc == "libx265":
@@ -478,7 +478,7 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
         enc = capture_encoder(ff, fmt, W, H, fps) or pick_encoder(ff, "h264")  # beyond H.264's limits: HEVC
         status(f"Recording {W}x{H} at {fps} fps{note}...")
         src = f"gfxcapture=hwnd={h}:max_framerate={fps}:capture_cursor=0{crop}"
-        if not (enc.endswith("_nvenc") and nvenc_takes_capture(ff, h, enc)):  # else via system memory
+        if not (enc.endswith(("_nvenc", "_amf", "_qsv")) and nvenc_takes_capture(ff, h, enc)):  # else via system memory
             src += ",hwdownload,format=bgra"
         tmp = unique(title + ".part", "mkv")
         run_ffmpeg([ff, "-y", "-hide_banner", "-filter_complex", src, "-t", str(seconds + extra), "-fps_mode", "cfr",
