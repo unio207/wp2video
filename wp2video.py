@@ -3,9 +3,10 @@
 Drop a wallpaper folder on the window, pick settings, hit Export.
 Needs: Wallpaper Engine installed, ffmpeg 8+ (with gfxcapture) next to this file or on PATH.
 Run headless:  python wp2video.py <wallpaper folder> [1080p|1440p|4K] [30|60|Max] [seconds|loop] [mp4|webm|png] [out dir]
-               [--seamless] [--browser]
+               [--seamless] [--browser] [--preset "Preset Name"]
   png: one full-size still (a scene at its own resolution). loop: use the length the wallpaper says it loops for. --seamless: crossfade the end into the start.
   --browser: render a web wallpaper in headless Edge/Chrome on a virtual clock instead of Wallpaper Engine.
+  --preset: apply a saved Wallpaper Engine preset (or "Current settings") when recording a scene/web wallpaper.
 """
 import ctypes, functools, glob, json, math, os, re, shutil, struct, subprocess, sys, threading, time, winreg
 from ctypes import wintypes
@@ -169,21 +170,83 @@ def loop_length(ff, path):
     return None
 
 
-def user_position(we, folder):
-    """The user's alignment position slider (0-100) for this wallpaper, from Wallpaper Engine's config."""
+def _load_we_config(we):
     try:
-        cfg = json.load(open(os.path.join(os.path.dirname(we), "config.json"), encoding="utf-8-sig"))
+        return json.load(open(os.path.join(os.path.dirname(we), "config.json"), encoding="utf-8-sig"))
     except Exception:
-        return 50
+        return {}
+
+
+def current_properties(we, folder):
+    """The user's currently active per-wallpaper properties from Wallpaper Engine's config.json."""
+    cfg = _load_we_config(we)
     want = os.path.normpath(folder).lower()
     for u in cfg.values():
         if not isinstance(u, dict):
             continue
         for f, mons in u.get("wproperties", {}).items():
             if os.path.normpath(os.path.dirname(f)).lower() == want and isinstance(mons, dict):
-                for mon in sorted(mons, key=lambda m: m != "MonitorPositionL0T0"):
-                    if "alignmentposition" in mons[mon]:
-                        return float(mons[mon]["alignmentposition"])
+                for mon in sorted(mons, key=lambda m: m not in ("Monitor0", "MonitorPositionL0T0")):
+                    if isinstance(mons[mon], dict) and mons[mon]:
+                        return dict(mons[mon])
+    return {}
+
+
+def wallpaper_presets(we, folder):
+    """Saved Wallpaper Engine presets for this wallpaper as {name: properties_dict}."""
+    cfg = _load_we_config(we)
+    want = os.path.normpath(folder).lower()
+    presets = {}
+    for u in cfg.values():
+        if not isinstance(u, dict):
+            continue
+        wpresets_dicts = [
+            u.get("general", {}).get("wpresets", {}),
+            u.get("general", {}).get("wallpaperconfig", {}).get("wpresets", {}),
+            u.get("wpresets", {}),
+        ]
+        for wp_map in wpresets_dicts:
+            if not isinstance(wp_map, dict):
+                continue
+            for f, entry in wp_map.items():
+                if os.path.normpath(os.path.dirname(f)).lower() == want and isinstance(entry, dict):
+                    for item in entry.get("presets", []):
+                        if isinstance(item, dict) and item.get("name") and isinstance(item.get("properties"), dict):
+                            presets[item["name"]] = dict(item["properties"])
+    return presets
+
+
+def resolve_preset_properties(we, folder, preset):
+    """Return the properties dict for a chosen preset name (or 'Current settings'), or None for Default."""
+    if not preset or preset == "Default":
+        return None
+    if preset.lower() == "current settings":
+        props = current_properties(we, folder)
+        if not props:
+            raise RuntimeError("No current Wallpaper Engine settings found for this wallpaper.")
+        return props
+    presets = wallpaper_presets(we, folder)
+    if preset in presets:
+        return presets[preset]
+    for name, props in presets.items():
+        if name.lower() == preset.lower():
+            return props
+    raise RuntimeError(f"Preset '{preset}' was not found in Wallpaper Engine for this wallpaper.")
+
+
+def user_position(we, folder, preset_props=None):
+    """The user's alignment position slider (0-100) for this wallpaper, from the preset or Wallpaper Engine's config."""
+    if isinstance(preset_props, dict) and "alignmentposition" in preset_props:
+        try:
+            return float(preset_props["alignmentposition"])
+        except Exception:
+            pass
+    props = current_properties(we, folder)
+    if "alignmentposition" in props:
+        try:
+            return float(props["alignmentposition"])
+        except Exception:
+            pass
     return 50
 
 
@@ -360,9 +423,10 @@ def measure_fps(ff, h, cap_max):
 
 # ---------- export ----------
 
-def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False):
+def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False, preset=None):
     """seamless: crossfade the end into the start so the file loops. browser: render a web wallpaper in
-    headless Edge/Chrome on a virtual clock (webrender.py) instead of recording Wallpaper Engine."""
+    headless Edge/Chrome on a virtual clock (webrender.py) instead of recording Wallpaper Engine.
+    preset: optional Wallpaper Engine preset name (or 'Current settings') to apply via applyProperties."""
     ff = find_ffmpeg()
     folder, proj, title, kind = load_wallpaper(path)
     seconds = float(seconds)
@@ -404,12 +468,18 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
                                     status, progress, seamless=seamless)
 
     we = find_wallpaper_engine(folder)
+    preset_props = resolve_preset_properties(we, folder, preset)
+    preset_tag = ""
+    if preset_props and preset and preset != "Default":
+        safe_preset = re.sub(r'[<>:"/\\|?*]', "_", preset).strip()
+        if safe_preset:
+            preset_tag = f" [{safe_preset}]"
     W, H = RES[res]
     # render size: for scenes with a different aspect ratio, render the whole scene and crop at the user's position
     rw, rh, crop = W, H, ""
     size = scene_size(folder) if kind == "scene" else None
     if size:
-        a, pos = size[0] / size[1], user_position(we, folder)
+        a, pos = size[0] / size[1], user_position(we, folder, preset_props)
         if a > W / H + 0.01:
             rw = round(H * a / 2) * 2
             left = round((rw - W) * (100 - pos) / 100)
@@ -429,8 +499,11 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
         time.sleep(8)
     wt = f"wp2video-{os.getpid()}"
     vx = user32.GetSystemMetrics(76)  # leftmost edge of all monitors
-    subprocess.run([we, "-control", "openWallpaper", "-file", os.path.join(folder, "project.json"), "-playInWindow", wt,
-                    "-width", str(rw), "-height", str(rh), "-x", str(vx - rw - 100), "-y", "0"], creationflags=NOWIN)
+    open_cmd = [we, "-control", "openWallpaper", "-file", os.path.join(folder, "project.json"), "-playInWindow", wt,
+                "-width", str(rw), "-height", str(rh), "-x", str(vx - rw - 100), "-y", "0"]
+    if preset and preset != "Default" and preset.lower() != "current settings":
+        open_cmd += ["-preset", preset]
+    subprocess.run(open_cmd, creationflags=NOWIN)
     h = 0
     for _ in range(80):
         h = find_window(wt)
@@ -449,10 +522,17 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
             if not wait_until_drawn(ff, h):
                 raise RuntimeError("Wallpaper Engine showed only black for 14 s, so nothing was saved. Try again, "
                                    "or check that the wallpaper plays in Wallpaper Engine.")
+        if preset_props:
+            status(f"Applying preset '{preset}'...")
+            raw_props = json.dumps(preset_props, separators=(",", ":"))
+            # Pass a raw command string so Python's list2cmdline does NOT escape quotes into \" inside RAW~(...)~END
+            apply_cmd = f'"{we}" -control applyProperties -location "{wt}" -properties RAW~({raw_props})~END'
+            subprocess.run(apply_cmd, creationflags=NOWIN)
+            time.sleep(0.75)
         if still:
             time.sleep(2)  # past intro fade-ins
             status(f"Saving a full-size still ({rw}x{rh})...")
-            out = unique(f"{title} ({rw}x{rh})", "png")
+            out = unique(f"{title}{preset_tag} ({rw}x{rh})", "png")
             if not grab_frame(ff, h, out):  # same off-screen fallback as for video
                 place_window(h, 0, 0, rw, rh)
                 time.sleep(2)
@@ -491,7 +571,7 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
         subprocess.run([we, "-control", "closeWallpaper", "-location", wt], creationflags=NOWIN)
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
-    out = unique(f"{title} ({W}x{H} {fps}fps)", fmt)
+    out = unique(f"{title}{preset_tag} ({W}x{H} {fps}fps)", fmt)
     try:
         if seamless:
             status("Making it loop seamlessly...")
@@ -539,6 +619,9 @@ def gui():
         in_browser.config(state="normal" if kind == "web" else "disabled")
         if kind != "web":
             browser_var.set(False)
+
+        refresh_presets(p, kind, reset=True)
+
         hint.config(text="Looking for a loop length...")
 
         def find_loop():  # ffmpeg reads the video's length, so off the UI thread
@@ -573,30 +656,60 @@ def gui():
                      width=12).grid(row=1 + i, column=1, sticky="w", **pad)
         opts[label] = v
 
+    def refresh_presets(p=None, kind=None, reset=False):
+        p = p or state.get("path")
+        if not p:
+            return
+        if kind is None:
+            try:
+                _, _, _, kind = load_wallpaper(p)
+            except Exception:
+                return
+        preset_choices = ["Default"]
+        if kind in ("scene", "web"):
+            try:
+                we = find_wallpaper_engine(p)
+                if current_properties(we, p):
+                    preset_choices.append("Current settings")
+                preset_choices.extend(wallpaper_presets(we, p).keys())
+            except Exception:
+                pass
+            preset_box.config(values=preset_choices, state="readonly")
+        else:
+            preset_box.config(values=preset_choices, state="disabled")
+        if reset or preset_var.get() not in preset_choices:
+            preset_var.set("Default")
+
+    ttk.Label(root, text="Preset").grid(row=5, column=0, sticky="w", **pad)
+    preset_var = tk.StringVar(value="Default")
+    preset_box = ttk.Combobox(root, textvariable=preset_var, values=["Default"], state="disabled", width=26,
+                              postcommand=refresh_presets)
+    preset_box.grid(row=5, column=1, columnspan=2, sticky="w", **pad)
+
     hint = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
-    hint.grid(row=5, column=0, columnspan=3, sticky="w", padx=14)
+    hint.grid(row=6, column=0, columnspan=3, sticky="w", padx=14)
     seamless_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(root, text="Seamless loop (crossfade the end into the start)", variable=seamless_var
-                    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 0))
+                    ).grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 0))
     browser_var = tk.BooleanVar(value=False)
     in_browser = ttk.Checkbutton(root, text="Web wallpapers: render in the browser, frame-exact (no Wallpaper Engine)",
                                  variable=browser_var, state="disabled")
-    in_browser.grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 0))
+    in_browser.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 0))
 
-    ttk.Label(root, text="Save to").grid(row=8, column=0, sticky="w", **pad)
+    ttk.Label(root, text="Save to").grid(row=9, column=0, sticky="w", **pad)
     out_var = tk.StringVar(value=downloads_dir())
-    ttk.Entry(root, textvariable=out_var, width=34).grid(row=8, column=1, sticky="we", **pad)
+    ttk.Entry(root, textvariable=out_var, width=34).grid(row=9, column=1, sticky="we", **pad)
     ttk.Button(root, text="Browse", command=lambda: (d := filedialog.askdirectory(initialdir=out_var.get())) and out_var.set(d)
-               ).grid(row=8, column=2, sticky="e", padx=(0, 14))
+               ).grid(row=9, column=2, sticky="e", padx=(0, 14))
 
     go = ttk.Button(root, text="Export", state="disabled")
-    go.grid(row=9, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
+    go.grid(row=10, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
     bar = ttk.Progressbar(root, maximum=1.0)
-    bar.grid(row=10, column=0, columnspan=3, sticky="we", padx=14)
+    bar.grid(row=11, column=0, columnspan=3, sticky="we", padx=14)
     msg = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
-    msg.grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 0))
+    msg.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 0))
     link = tk.Label(root, text="", fg="#0b57d0", cursor="hand2", font=("Segoe UI", 9, "underline"), wraplength=420, justify="left")
-    link.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 14))
+    link.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 14))
 
     def ui(fn):
         root.after(0, fn)
@@ -617,7 +730,12 @@ def gui():
         bar["value"] = 0
         args = (state["path"], opts["Resolution"].get(), opts["Frame rate"].get(), seconds,
                 opts["Format"].get(), out_var.get())
-        flags = {"seamless": seamless_var.get(), "browser": browser_var.get()}
+        chosen_preset = preset_var.get()
+        flags = {
+            "seamless": seamless_var.get(),
+            "browser": browser_var.get(),
+            "preset": None if chosen_preset == "Default" else chosen_preset,
+        }
 
         def work():
             try:
@@ -679,8 +797,26 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         if sys.stdout:  # titles can have characters the console code page can't print
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        flags = {f for f in sys.argv[1:] if f.startswith("--")}
-        a = [x for x in sys.argv[1:] if not x.startswith("--")] + [None] * 6
+        flags = set()
+        preset_arg = None
+        positional = []
+        raw_args = sys.argv[1:]
+        idx = 0
+        while idx < len(raw_args):
+            tok = raw_args[idx]
+            if tok == "--preset" and idx + 1 < len(raw_args):
+                preset_arg = raw_args[idx + 1]
+                idx += 2
+            elif tok.startswith("--preset="):
+                preset_arg = tok.split("=", 1)[1]
+                idx += 1
+            elif tok.startswith("--"):
+                flags.add(tok)
+                idx += 1
+            else:
+                positional.append(tok)
+                idx += 1
+        a = positional + [None] * 6
         seconds = a[3] or "30"
         if seconds == "loop":
             found = loop_length(find_ffmpeg(), a[0])
@@ -689,7 +825,8 @@ if __name__ == "__main__":
             seconds = found[0]
             print(f"Loops every {seconds:g} s ({found[1]})")
         out = export(a[0], a[1] or "1080p", a[2] or "60", float(seconds), a[4] or "mp4", a[5] or downloads_dir(),
-                     status=print, progress=lambda f: None, seamless="--seamless" in flags, browser="--browser" in flags)
+                     status=print, progress=lambda f: None, seamless="--seamless" in flags, browser="--browser" in flags,
+                     preset=preset_arg)
         print("saved:", out)
     else:
         gui()
