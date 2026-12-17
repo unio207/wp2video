@@ -209,13 +209,13 @@ def open_page(b, folder, proj, epoch):
     b.js(f"window.__wp2v.applyProperties({json.dumps(default_properties(proj))})")
 
 
-def render_still(path, res, out_dir, status, at=2.0):
+def render_still(path, size, out_dir, status, at=2.0):
     """One lossless PNG of the page `at` seconds in. The clock steps there at 60 fps, so pages that animate
     their way in look the way they would on screen."""
     folder, proj, title, kind = w.load_wallpaper(path)
     if kind != "web":
         raise RuntimeError(f"Only web wallpapers render this way, not {kind or 'unknown'}.")
-    W, H = w.RES[res]
+    W, H = size
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, f"{title} ({W}x{H}).png")
     k = 2
@@ -272,12 +272,12 @@ def render_range(folder, proj, W, H, fps, start, end, ff, enc, seg, tick, epoch)
             enc_p.kill()
 
 
-def render_web(path, res, fps, seconds, fmt, out_dir, status, progress, workers=None, seamless=False):
+def render_web(path, size, fps, seconds, fmt, out_dir, status, progress, workers=None, seamless=False):
     ff = w.find_ffmpeg()
     folder, proj, title, kind = w.load_wallpaper(path)
     if kind != "web":
         raise RuntimeError(f"Only web wallpapers render this way, not {kind or 'unknown'}.")
-    W, H = w.RES[res]
+    W, H = size
     seconds = float(seconds)
     fps, total = int(fps), round((seconds + (w.seamless_fade(seconds) if seamless else 0)) * int(fps))
     os.makedirs(out_dir, exist_ok=True)
@@ -339,6 +339,6 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     a = sys.argv[1:] + [None] * 7
     t0 = time.time()
-    out = render_web(a[0], a[1] or "1080p", a[2] or 60, a[3] or 10, a[4] or "mp4", a[5] or w.downloads_dir(),
+    out = render_web(a[0], w.out_size(a[1] or "1080p"), a[2] or 60, a[3] or 10, a[4] or "mp4", a[5] or w.downloads_dir(),
                      status=print, progress=lambda f: None, workers=int(a[6]) if a[6] else None)
     print(f"saved: {out} ({time.time() - t0:.1f} s)")

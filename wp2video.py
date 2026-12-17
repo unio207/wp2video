@@ -3,9 +3,10 @@
 Drop a wallpaper folder on the window, pick settings, hit Export.
 Needs: Wallpaper Engine installed, ffmpeg 8+ (with gfxcapture) next to this file or on PATH.
 Run headless:  python wp2video.py <wallpaper folder> [1080p|1440p|4K] [30|60|Max] [seconds|loop] [mp4|webm|png] [out dir]
-               [--seamless] [--browser]
+               [--seamless] [--browser] [--shape=16:9|9:16|9:19.5]
   png: one full-size still (a scene at its own resolution). loop: use the length the wallpaper says it loops for. --seamless: crossfade the end into the start.
   --browser: render a web wallpaper in headless Edge/Chrome on a virtual clock instead of Wallpaper Engine.
+  --shape: 9:16 and 9:19.5 are portrait, for phones: 1080p is 1080x1920 or 1080x2340, cropped from the wallpaper.
 """
 import ctypes, functools, glob, json, math, os, re, shutil, struct, subprocess, sys, threading, time, winreg
 from ctypes import wintypes
@@ -19,10 +20,20 @@ except Exception:
 user32 = ctypes.windll.user32
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
 RES = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4K": (3840, 2160)}
+# shape: height over width. The portrait ones are for phones; 9:19.5 is most phone screens (1080x2340, 1179x2556)
+SHAPES = {"16:9": None, "9:16": Fraction(16, 9), "9:19.5": Fraction(39, 18)}
 STD_FPS = [24, 30, 48, 60, 90, 120, 144, 165, 180, 240]
 
 
 # ---------- locating things ----------
+
+def out_size(res, shape="16:9"):
+    """(width, height) of the output. A portrait shape keeps the resolution's short side as the width:
+    1080p is 1080x1920 at 9:16 and 1080x2340 at 9:19.5."""
+    W, H = RES[res]
+    r = SHAPES[shape]
+    return (W, H) if r is None else (H, round(H * r / 2) * 2)
+
 
 def app_dir():
     return os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
@@ -216,11 +227,12 @@ def enc_args(enc):
 
 
 def capture_encoder(ff, fmt, W, H, fps):
-    """The encoder to record with: AV1 for WebM, HEVC past H.264's limits, H.264 otherwise; None for WebM
+    """The encoder to record with: AV1 for WebM, HEVC past H.264's limits (a pixel rate past 4K at 60 fps, or a
+    side over 4096), H.264 otherwise; None for WebM
     without hardware AV1 (then it's VP9 on the CPU)."""
     if fmt == "webm":
         return pick_encoder(ff, "av1")
-    return pick_encoder(ff, "hevc" if W * H * fps > 3840 * 2160 * 60 else "h264")
+    return pick_encoder(ff, "hevc" if W * H * fps > 3840 * 2160 * 60 or max(W, H) > 4096 else "h264")
 
 
 def output_args(enc, fmt):
@@ -343,11 +355,11 @@ def wait_until_drawn(ff, h, limit=7):
     return False
 
 
-def grab_frame(ff, h, out):
+def grab_frame(ff, h, out, crop=""):
     """Save the window's next frame as an opaque PNG; False if none arrives within 10 s."""
     try:
         subprocess.run([ff, "-y", "-hide_banner", "-v", "error", "-filter_complex",
-                        f"gfxcapture=hwnd={h}:capture_cursor=0,hwdownload,format=bgra,format=rgb24",
+                        f"gfxcapture=hwnd={h}:capture_cursor=0{crop},hwdownload,format=bgra,format=rgb24",
                         "-frames:v", "1", out], creationflags=NOWIN, timeout=10)
     except subprocess.TimeoutExpired:
         return False
@@ -386,13 +398,16 @@ def measure_fps(ff, h, cap_max):
 
 # ---------- export ----------
 
-def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False):
+def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False, shape="16:9"):
     """seamless: crossfade the end into the start so the file loops. browser: render a web wallpaper in
-    headless Edge/Chrome on a virtual clock (webrender.py) instead of recording Wallpaper Engine."""
+    headless Edge/Chrome on a virtual clock (webrender.py) instead of recording Wallpaper Engine.
+    shape: a key of SHAPES; the portrait ones crop the wallpaper to a phone's shape."""
     ff = find_ffmpeg()
     folder, proj, title, kind = load_wallpaper(path)
     seconds = float(seconds)
     extra = seamless_fade(seconds) if seamless else 0
+    W, H = out_size(res, shape)
+    portrait = SHAPES[shape] is not None
     os.makedirs(out_dir, exist_ok=True)
 
     def unique(stem, ext):
@@ -405,6 +420,24 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
 
     if kind == "video":
         src = os.path.join(folder, proj["file"])
+        if portrait:  # scaled to cover W x H, then cropped there at the user's alignment position
+            try:
+                pos = user_position(find_wallpaper_engine(folder), folder)
+            except RuntimeError:
+                pos = 50
+            f = (100 - pos) / 100
+            fit = ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}:(iw-{W})*{f}:(ih-{H})*{f}"]
+            out = unique(f"{title} ({W}x{H})", fmt)
+            if fmt == "png":
+                status(f"Saving a still ({W}x{H})...")
+                run_checked([ff, "-y", "-hide_banner", "-v", "error", "-ss", str(min(1.0, (duration(ff, src) or 0) / 2)),
+                             "-i", src] + fit + ["-frames:v", "1", out])
+            else:
+                status(f"Cropping the video to {W}x{H}...")
+                v, mux = output_args(capture_encoder(ff, fmt, W, H, 60), fmt)
+                run_ffmpeg([ff, "-y", "-hide_banner", "-i", src] + fit + v + mux + ["-an", out],
+                           duration(ff, src) or 1, progress)
+            return out
         out = unique(title, fmt)
         if fmt == "png":  # a frame 1 s in (or halfway, for a short file), at the file's own size
             status("Saving a full-size still...")
@@ -424,13 +457,12 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
     if kind == "web" and browser:
         import webrender
         if fmt == "png":
-            return webrender.render_still(path, res, out_dir, status)
+            return webrender.render_still(path, (W, H), out_dir, status)
         # every frame is rendered at its exact time, so there's no PC speed to measure; Max means 60 here
-        return webrender.render_web(path, res, 60 if fps_choice == "Max" else int(fps_choice), seconds, fmt, out_dir,
+        return webrender.render_web(path, (W, H), 60 if fps_choice == "Max" else int(fps_choice), seconds, fmt, out_dir,
                                     status, progress, seamless=seamless)
 
     we = find_wallpaper_engine(folder)
-    W, H = RES[res]
     # render size: for scenes with a different aspect ratio, render the whole scene and crop at the user's position
     rw, rh, crop = W, H, ""
     size = scene_size(folder) if kind == "scene" else None
@@ -445,7 +477,7 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
             top = round((rh - H) * (100 - pos) / 100)
             crop = f":crop_top={top}:crop_bottom={rh - H - top}"
     still = fmt == "png"
-    if still and size:  # full size: a scene at its own resolution, uncropped
+    if still and size and not portrait:  # full size: a scene at its own resolution, uncropped
         rw, rh, crop = size[0], size[1], ""
 
     status("Starting Wallpaper Engine...")
@@ -477,12 +509,13 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
                                    "or check that the wallpaper plays in Wallpaper Engine.")
         if still:
             time.sleep(2)  # past intro fade-ins
-            status(f"Saving a full-size still ({rw}x{rh})...")
-            out = unique(f"{title} ({rw}x{rh})", "png")
-            if not grab_frame(ff, h, out):  # same off-screen fallback as for video
+            sw, sh = (W, H) if portrait else (rw, rh)
+            status(f"Saving a still ({sw}x{sh})..." if portrait else f"Saving a full-size still ({sw}x{sh})...")
+            out = unique(f"{title} ({sw}x{sh})", "png")
+            if not grab_frame(ff, h, out, crop):  # same off-screen fallback as for video
                 place_window(h, 0, 0, rw, rh)
                 time.sleep(2)
-                if not grab_frame(ff, h, out):
+                if not grab_frame(ff, h, out, crop):
                     raise RuntimeError("Couldn't capture the wallpaper window.")
             return out
 
@@ -538,6 +571,10 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
 
 # ---------- GUI ----------
 
+# what the Shape menu says, for each key of SHAPES
+SHAPE_LABELS = {"16:9": "16:9", "9:16 phone": "9:16", "9:19.5 phone": "9:19.5"}
+
+
 def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog
@@ -588,6 +625,7 @@ def gui():
 
     opts = {}
     for i, (label, values, default) in enumerate([("Resolution", list(RES), "1080p"),
+                                                  ("Shape", list(SHAPE_LABELS), "16:9"),
                                                   ("Frame rate", ["30", "60", "Max"], "60"),
                                                   ("Length (seconds)", ["10", "30", "60"], "30"),
                                                   ("Format", ["mp4", "webm", "png"], "mp4")]):
@@ -599,29 +637,29 @@ def gui():
         opts[label] = v
 
     hint = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
-    hint.grid(row=5, column=0, columnspan=3, sticky="w", padx=14)
+    hint.grid(row=6, column=0, columnspan=3, sticky="w", padx=14)
     seamless_var = tk.BooleanVar(value=False)
     ttk.Checkbutton(root, text="Seamless loop (crossfade the end into the start)", variable=seamless_var
-                    ).grid(row=6, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 0))
+                    ).grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(6, 0))
     browser_var = tk.BooleanVar(value=False)
     in_browser = ttk.Checkbutton(root, text="Web wallpapers: render in the browser, frame-exact (no Wallpaper Engine)",
                                  variable=browser_var, state="disabled")
-    in_browser.grid(row=7, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 0))
+    in_browser.grid(row=8, column=0, columnspan=3, sticky="w", padx=14, pady=(2, 0))
 
-    ttk.Label(root, text="Save to").grid(row=8, column=0, sticky="w", **pad)
+    ttk.Label(root, text="Save to").grid(row=9, column=0, sticky="w", **pad)
     out_var = tk.StringVar(value=downloads_dir())
-    ttk.Entry(root, textvariable=out_var, width=34).grid(row=8, column=1, sticky="we", **pad)
+    ttk.Entry(root, textvariable=out_var, width=34).grid(row=9, column=1, sticky="we", **pad)
     ttk.Button(root, text="Browse", command=lambda: (d := filedialog.askdirectory(initialdir=out_var.get())) and out_var.set(d)
-               ).grid(row=8, column=2, sticky="e", padx=(0, 14))
+               ).grid(row=9, column=2, sticky="e", padx=(0, 14))
 
     go = ttk.Button(root, text="Export", state="disabled")
-    go.grid(row=9, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
+    go.grid(row=10, column=0, columnspan=3, sticky="we", padx=14, pady=(10, 4))
     bar = ttk.Progressbar(root, maximum=1.0)
-    bar.grid(row=10, column=0, columnspan=3, sticky="we", padx=14)
+    bar.grid(row=11, column=0, columnspan=3, sticky="we", padx=14)
     msg = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
-    msg.grid(row=11, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 0))
+    msg.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 0))
     link = tk.Label(root, text="", fg="#0b57d0", cursor="hand2", font=("Segoe UI", 9, "underline"), wraplength=420, justify="left")
-    link.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 14))
+    link.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 14))
 
     def ui(fn):
         root.after(0, fn)
@@ -642,7 +680,8 @@ def gui():
         bar["value"] = 0
         args = (state["path"], opts["Resolution"].get(), opts["Frame rate"].get(), seconds,
                 opts["Format"].get(), out_var.get())
-        flags = {"seamless": seamless_var.get(), "browser": browser_var.get()}
+        flags = {"seamless": seamless_var.get(), "browser": browser_var.get(),
+                 "shape": SHAPE_LABELS[opts["Shape"].get()]}
 
         def work():
             try:
@@ -705,6 +744,9 @@ if __name__ == "__main__":
         if sys.stdout:  # titles can have characters the console code page can't print
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         flags = {f for f in sys.argv[1:] if f.startswith("--")}
+        bad = [f for f in flags if f.startswith("--shape=") and f[len("--shape="):] not in SHAPES]
+        if bad:
+            sys.exit(f"{bad[0]}: the shape is one of {', '.join(SHAPES)}")
         a = [x for x in sys.argv[1:] if not x.startswith("--")] + [None] * 6
         seconds = a[3] or "30"
         if seconds == "loop":
@@ -714,7 +756,8 @@ if __name__ == "__main__":
             seconds = found[0]
             print(f"Loops every {seconds:g} s ({found[1]})")
         out = export(a[0], a[1] or "1080p", a[2] or "60", float(seconds), a[4] or "mp4", a[5] or downloads_dir(),
-                     status=print, progress=lambda f: None, seamless="--seamless" in flags, browser="--browser" in flags)
+                     status=print, progress=lambda f: None, seamless="--seamless" in flags, browser="--browser" in flags,
+                     shape=next((f[len("--shape="):] for f in flags if f.startswith("--shape=")), "16:9"))
         print("saved:", out)
     else:
         gui()
