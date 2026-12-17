@@ -3,10 +3,11 @@
 Drop a wallpaper folder on the window, pick settings, hit Export.
 Needs: Wallpaper Engine installed, ffmpeg 8+ (with gfxcapture) next to this file or on PATH.
 Run headless:  python wp2video.py <wallpaper folder> [1080p|1440p|4K] [30|60|Max] [seconds|loop] [mp4|webm|png] [out dir]
-               [--seamless] [--browser] [--shape=16:9|9:16|9:19.5]
+               [--seamless] [--browser] [--screen=<phone>|WxH]
   png: one full-size still (a scene at its own resolution). loop: use the length the wallpaper says it loops for. --seamless: crossfade the end into the start.
   --browser: render a web wallpaper in headless Edge/Chrome on a virtual clock instead of Wallpaper Engine.
-  --shape: 9:16 and 9:19.5 are portrait, for phones: 1080p is 1080x1920 or 1080x2340, cropped from the wallpaper.
+  --screen: make a phone wallpaper at a phone's own screen size, cropped from the wallpaper: a name from PHONES
+            (--screen="iPhone 17 Pro Max") or a size (--screen=1080x2400). The resolution argument is then ignored.
 """
 import ctypes, functools, glob, json, math, os, re, shutil, struct, subprocess, sys, threading, time, winreg
 from ctypes import wintypes
@@ -20,19 +21,32 @@ except Exception:
 user32 = ctypes.windll.user32
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
 RES = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4K": (3840, 2160)}
-# shape: height over width. The portrait ones are for phones; 9:19.5 is most phone screens (1080x2340, 1179x2556)
-SHAPES = {"16:9": None, "9:16": Fraction(16, 9), "9:19.5": Fraction(39, 18)}
+# phone screens in pixels, named for the newest models with each size; the wallpaper is cropped to fill one exactly
+PHONES = {
+    "iPhone 17 / 17 Pro / 16 Pro": (1206, 2622),
+    "iPhone 17 Pro Max / 16 Pro Max": (1320, 2868),
+    "iPhone Air": (1260, 2736),
+    "iPhone 16 / 15": (1179, 2556),
+    "Galaxy S25": (1080, 2340),
+    "Galaxy S25+ / S25 Ultra": (1440, 3120),
+    "Pixel 10 / 9": (1080, 2424),
+    "Pixel 10 Pro / 9 Pro": (1280, 2856),
+    "Pixel 10 Pro XL / 9 Pro XL": (1344, 2992),
+    "Other phone": (1080, 2400),  # the most common Android size
+}
 STD_FPS = [24, 30, 48, 60, 90, 120, 144, 165, 180, 240]
 
 
 # ---------- locating things ----------
 
-def out_size(res, shape="16:9"):
-    """(width, height) of the output. A portrait shape keeps the resolution's short side as the width:
-    1080p is 1080x1920 at 9:16 and 1080x2340 at 9:19.5."""
-    W, H = RES[res]
-    r = SHAPES[shape]
-    return (W, H) if r is None else (H, round(H * r / 2) * 2)
+def parse_screen(screen):
+    """(width, height) for a phone name from PHONES or a size such as 1080x2400."""
+    if screen in PHONES:
+        return PHONES[screen]
+    m = re.fullmatch(r"(\d+)x(\d+)", screen or "")
+    if not m or not (16 <= int(m[1]) <= 8192 and 16 <= int(m[2]) <= 8192):
+        raise ValueError(f"{screen!r} isn't a phone this knows ({', '.join(PHONES)}) or a size like 1080x2400")
+    return int(m[1]) // 2 * 2, int(m[2]) // 2 * 2  # encoders want even sizes
 
 
 def app_dir():
@@ -398,16 +412,17 @@ def measure_fps(ff, h, cap_max):
 
 # ---------- export ----------
 
-def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False, shape="16:9"):
+def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seamless=False, browser=False, screen=None):
     """seamless: crossfade the end into the start so the file loops. browser: render a web wallpaper in
     headless Edge/Chrome on a virtual clock (webrender.py) instead of recording Wallpaper Engine.
-    shape: a key of SHAPES; the portrait ones crop the wallpaper to a phone's shape."""
+    screen: (width, height) to save at instead of res, such as a phone's screen from PHONES. The wallpaper is
+    cropped to fill it, and video wallpapers are cropped and scaled to it instead of copied."""
     ff = find_ffmpeg()
     folder, proj, title, kind = load_wallpaper(path)
     seconds = float(seconds)
     extra = seamless_fade(seconds) if seamless else 0
-    W, H = out_size(res, shape)
-    portrait = SHAPES[shape] is not None
+    W, H = screen or RES[res]
+    portrait = bool(screen)  # only phones are passed as a screen
     os.makedirs(out_dir, exist_ok=True)
 
     def unique(stem, ext):
@@ -571,10 +586,6 @@ def export(path, res, fps_choice, seconds, fmt, out_dir, status, progress, seaml
 
 # ---------- GUI ----------
 
-# what the Shape menu says, for each key of SHAPES
-SHAPE_LABELS = {"16:9": "16:9", "9:16 phone": "9:16", "9:19.5 phone": "9:19.5"}
-
-
 def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog
@@ -623,18 +634,32 @@ def gui():
 
     drop.bind("<Button-1>", lambda e: (p := filedialog.askdirectory(title="Choose a wallpaper folder")) and set_wallpaper(p))
 
-    opts = {}
-    for i, (label, values, default) in enumerate([("Resolution", list(RES), "1080p"),
-                                                  ("Shape", list(SHAPE_LABELS), "16:9"),
+    opts, boxes = {}, {}
+    for i, (label, values, default) in enumerate([("Made for", ["Monitor"] + list(PHONES), "Monitor"),
+                                                  ("Resolution", list(RES), "1080p"),
                                                   ("Frame rate", ["30", "60", "Max"], "60"),
                                                   ("Length (seconds)", ["10", "30", "60"], "30"),
                                                   ("Format", ["mp4", "webm", "png"], "mp4")]):
         ttk.Label(root, text=label).grid(row=1 + i, column=0, sticky="w", **pad)
         v = tk.StringVar(value=default)
         # Length takes any number of seconds, so a loop length can be filled in or typed
-        ttk.Combobox(root, textvariable=v, values=values, state="normal" if label.startswith("Length") else "readonly",
-                     width=12).grid(row=1 + i, column=1, sticky="w", **pad)
+        boxes[label] = ttk.Combobox(root, textvariable=v, values=values, width=30 if label == "Made for" else 12, height=12,
+                                    state="normal" if label.startswith("Length") else "readonly")
+        boxes[label].grid(row=1 + i, column=1, sticky="w", **pad)
         opts[label] = v
+
+    def made_for(e=None):  # a phone has one size, its screen's, so Resolution shows it and can't be changed
+        phone = PHONES.get(opts["Made for"].get())
+        if phone:
+            if str(boxes["Resolution"]["state"]) != "disabled":
+                state["monitor res"] = opts["Resolution"].get()
+            opts["Resolution"].set(f"{phone[0]} x {phone[1]}")
+            boxes["Resolution"].config(state="disabled")
+        elif str(boxes["Resolution"]["state"]) == "disabled":
+            opts["Resolution"].set(state.get("monitor res", "1080p"))
+            boxes["Resolution"].config(state="readonly")
+
+    boxes["Made for"].bind("<<ComboboxSelected>>", made_for)
 
     hint = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
     hint.grid(row=6, column=0, columnspan=3, sticky="w", padx=14)
@@ -678,10 +703,10 @@ def gui():
         go.config(state="disabled")
         link.config(text="")
         bar["value"] = 0
-        args = (state["path"], opts["Resolution"].get(), opts["Frame rate"].get(), seconds,
+        phone = PHONES.get(opts["Made for"].get())
+        args = (state["path"], "1080p" if phone else opts["Resolution"].get(), opts["Frame rate"].get(), seconds,
                 opts["Format"].get(), out_var.get())
-        flags = {"seamless": seamless_var.get(), "browser": browser_var.get(),
-                 "shape": SHAPE_LABELS[opts["Shape"].get()]}
+        flags = {"seamless": seamless_var.get(), "browser": browser_var.get(), "screen": phone}
 
         def work():
             try:
@@ -744,9 +769,11 @@ if __name__ == "__main__":
         if sys.stdout:  # titles can have characters the console code page can't print
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         flags = {f for f in sys.argv[1:] if f.startswith("--")}
-        bad = [f for f in flags if f.startswith("--shape=") and f[len("--shape="):] not in SHAPES]
-        if bad:
-            sys.exit(f"{bad[0]}: the shape is one of {', '.join(SHAPES)}")
+        screen = next((f[len("--screen="):] for f in flags if f.startswith("--screen=")), None)
+        try:
+            size = parse_screen(screen) if screen else None
+        except ValueError as ex:
+            sys.exit(str(ex))
         a = [x for x in sys.argv[1:] if not x.startswith("--")] + [None] * 6
         seconds = a[3] or "30"
         if seconds == "loop":
@@ -757,7 +784,7 @@ if __name__ == "__main__":
             print(f"Loops every {seconds:g} s ({found[1]})")
         out = export(a[0], a[1] or "1080p", a[2] or "60", float(seconds), a[4] or "mp4", a[5] or downloads_dir(),
                      status=print, progress=lambda f: None, seamless="--seamless" in flags, browser="--browser" in flags,
-                     shape=next((f[len("--shape="):] for f in flags if f.startswith("--shape=")), "16:9"))
+                     screen=size)
         print("saved:", out)
     else:
         gui()

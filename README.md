@@ -39,14 +39,13 @@ Keep `wp2video.exe` and `ffmpeg.exe` in the same folder.
    Wallpaper folders are in `Steam\steamapps\workshop\content\431960\<id>\`.
    In Wallpaper Engine, right-click a wallpaper and choose **Open in Explorer** to find one.
    To try it without picking one, use `examples\iss-earth` from this repo.
-2. Pick resolution (1080p, 1440p, 4K), frame rate (30, 60, or Max: as high as the wallpaper renders, up to 240 and up to Wallpaper Engine's own FPS limit in its Performance settings), length in seconds and format (mp4, webm, or png for a still).
-   For a phone, set **Shape** to **9:16 phone** or **9:19.5 phone** (the shape of most phone screens). The wallpaper is cropped to a portrait frame whose width is the resolution's short side: at 1080p that's 1080x1920 or 1080x2340, at 4K 2160x3840 or 2160x4680. See [Phone wallpapers](#phone-wallpapers).
+2. Pick what it's **Made for**: **Monitor**, or your phone (see [Phone wallpapers](#phone-wallpapers)). Then pick resolution (1080p, 1440p, 4K; a phone uses its own screen size), frame rate (30, 60, or Max: as high as the wallpaper renders, up to 240 and up to Wallpaper Engine's own FPS limit in its Performance settings), length in seconds and format (mp4, webm, or png for a still).
    If the wallpaper says how long it loops, Length is filled in for you (see [Loops](#loops)). Tick **Seamless loop** to make any length loop, and, for web wallpapers, **render in the browser** to skip Wallpaper Engine (see [Web wallpapers in the browser](#web-wallpapers-in-the-browser)).
 3. Click **Export**. When it's done, click the file name to show it in Explorer.
 
 Videos are saved to your **Downloads** folder unless you pick another one.
 
-Limits: the file has no audio. Video wallpapers skip the recording: the source file is copied, or converted if the format differs, so they ignore the resolution, frame rate and length settings (except with a phone shape, where they're cropped and scaled to it), and WebM conversion of them is always VP9 on the CPU. Application wallpapers aren't supported.
+Limits: the file has no audio. Video wallpapers skip the recording: the source file is copied, or converted if the format differs, so they ignore the resolution, frame rate and length settings (except for a phone, where they're cropped and scaled to its screen), and WebM conversion of them is always VP9 on the CPU. Application wallpapers aren't supported.
 
 Without the GUI, the same export runs from a terminal:
 
@@ -60,7 +59,7 @@ Saving...
 saved: out\ISS Earth view (1920x1080 60fps).mp4
 ```
 
-The arguments are `<folder> [1080p|1440p|4K] [30|60|Max] [seconds|loop] [mp4|webm|png] [out dir] [--seamless] [--browser] [--shape=16:9|9:16|9:19.5]`; `loop` uses the length the wallpaper says it loops for, and `--shape=9:16` or `--shape=9:19.5` makes a phone wallpaper.
+The arguments are `<folder> [1080p|1440p|4K] [30|60|Max] [seconds|loop] [mp4|webm|png] [out dir] [--seamless] [--browser] [--screen=<phone>|WxH]`; `loop` uses the length the wallpaper says it loops for. `--screen` makes a phone wallpaper, by a name from the list below (`--screen="iPhone 17 Pro Max / 16 Pro Max"`) or by size (`--screen=1080x2400`); the resolution argument is then ignored.
 
 On an RTX 4060 with NVENC, a 6 s export takes 10.4 s end to end, where it took 17.2 s before the load wait below was cut. About 4 s of it is not recording: up to 0.5 s waiting for the wallpaper to draw (`wait_until_drawn`) and 3.4 s measuring its frame rate (`measure_fps`). If Wallpaper Engine isn't already running, starting it adds a fixed 8 s.
 
@@ -72,15 +71,30 @@ Wallpaper Engine opens it straight from the repo folder, so it doesn't have to b
 
 ## Phone wallpapers
 
-The two phone shapes crop a portrait frame out of the wallpaper:
+Pick your phone under **Made for** and the video is saved at its screen's exact size, so it fills the lock and home screen without being scaled:
 
-- **Scenes** are rendered whole and cropped, as in [Aspect ratio](#how-it-works) below. A 16:9 scene for a 1080x2340 phone is rendered 4160x2340 and keeps its middle 1080 pixels, so it isn't stretched or blurred. That window has 3.9 times the pixels of the video, which can lower the frame rate a PC keeps up, most at 4K: 2160x4680 renders 8320x4680.
-- **Video wallpapers** are scaled to cover the frame, then cropped.
-- **Web wallpapers** open at the portrait size, so the page lays itself out for a tall screen, as it would on a phone.
+| Made for | Size |
+|---|---|
+| iPhone 17 / 17 Pro / 16 Pro | 1206x2622 |
+| iPhone 17 Pro Max / 16 Pro Max | 1320x2868 |
+| iPhone Air | 1260x2736 |
+| iPhone 16 / 15 | 1179x2556 |
+| Galaxy S25 | 1080x2340 |
+| Galaxy S25+ / S25 Ultra | 1440x3120 |
+| Pixel 10 / 9 | 1080x2424 |
+| Pixel 10 Pro / 9 Pro | 1280x2856 |
+| Pixel 10 Pro XL / 9 Pro XL | 1344x2992 |
+| Other phone | 1080x2400, the most common Android size |
 
-The crop follows the wallpaper's alignment slider in Wallpaper Engine, the same as on your desktop; at its default it's centred. A png still with a phone shape is the cropped frame, not the full-size scene.
+For a phone not listed, pick the one closest in shape, or give its size on the command line with `--screen=WxH`. The list is `PHONES` in `wp2video.py`.
 
-H.264 encoders stop at 4096 pixels a side, so 4K at 9:19.5 is saved as HEVC.
+A desktop wallpaper is wider than a phone, so a portrait strip is cropped out of it:
+
+- **Scenes** are rendered whole and cropped, as in [Aspect ratio](#how-it-works) below. A 16:9 scene for the iPhone 17 Pro Max is rendered 5098x2868 and keeps 1320 pixels of its width, so it isn't stretched or blurred. That window has 3.9 times the pixels of the video, which can lower the frame rate a PC keeps up.
+- **Video wallpapers** are scaled to cover the screen, then cropped.
+- **Web wallpapers** open at the phone's size, so the page lays itself out for a tall screen, as it would on a phone.
+
+The crop follows the wallpaper's alignment slider in Wallpaper Engine, the same as on your desktop; at its default it's centred. A png still for a phone is the cropped frame, not the full-size scene.
 
 ## How it works
 

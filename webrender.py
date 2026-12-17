@@ -339,6 +339,6 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     a = sys.argv[1:] + [None] * 7
     t0 = time.time()
-    out = render_web(a[0], w.out_size(a[1] or "1080p"), a[2] or 60, a[3] or 10, a[4] or "mp4", a[5] or w.downloads_dir(),
+    out = render_web(a[0], w.RES[a[1] or "1080p"], a[2] or 60, a[3] or 10, a[4] or "mp4", a[5] or w.downloads_dir(),
                      status=print, progress=lambda f: None, workers=int(a[6]) if a[6] else None)
     print(f"saved: {out} ({time.time() - t0:.1f} s)")
