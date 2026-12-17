@@ -684,7 +684,10 @@ def gui():
     msg = tk.Label(root, text="", fg="#555", font=("Segoe UI", 9), wraplength=420, justify="left")
     msg.grid(row=12, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 0))
     link = tk.Label(root, text="", fg="#0b57d0", cursor="hand2", font=("Segoe UI", 9, "underline"), wraplength=420, justify="left")
-    link.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 14))
+    link.grid(row=13, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 2))
+    credit = tk.Label(root, text="made by unio207", fg="#888", cursor="hand2", font=("Segoe UI", 8))
+    credit.grid(row=14, column=0, columnspan=3, sticky="e", padx=14, pady=(0, 8))
+    credit.bind("<Button-1>", lambda e: __import__("webbrowser").open("https://github.com/unio207/wp2video"))
 
     def ui(fn):
         root.after(0, fn)
