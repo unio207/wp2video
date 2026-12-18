@@ -1,9 +1,12 @@
-# Builds wp2video.zip with build.bat on Windows and publishes it as a release when a v* tag is pushed.
-# The release notes are the tag's annotation: git tag -a v1.2.3 -F notes.md
+# Builds wp2video.zip with build.bat on Windows and attaches it to a release. Either:
+# - publish a release on GitHub (website or API) with a new v* tag; the zip is added to it, or
+# - push an annotated v* tag (git tag -a v1.2.3 -F notes.md); a release is made with the tag's message as notes.
 name: release
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 permissions:
   contents: write
 jobs:
@@ -11,6 +14,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -31,6 +36,14 @@ jobs:
           .venv\Scripts\python -m pip install --quiet pyinstaller || exit /b 1
           call build.bat "%FFDIR%"
       - name: Publish
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" release/wp2video.zip --title "${{ github.ref_name }}" --notes-from-tag --verify-tag
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          # a release published on GitHub sets off both events (the tag push and the release); either may come first
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/wp2video.zip --clobber
+          else
+            gh release create "$TAG" release/wp2video.zip --title "$TAG" --notes-from-tag --verify-tag
+          fi
